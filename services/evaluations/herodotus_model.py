@@ -1,3 +1,4 @@
+import os
 from typing import List
 from dataclasses import dataclass, field
 import requests
@@ -9,10 +10,20 @@ from google.cloud.aiplatform_v1.types.prediction_service import GenerateContentR
 
 
 class HerodotusModel(GenerativeModel):
-    base_url = "https://myherodotus-1025771077852.us-west1.run.app/predict"
+    base_url = ""
 
     def __init__(self, modality):
         self.modality = modality
+        self.base_url = self.base_url or os.getenv("HERODOTUS_BASE_URL", "")
+        if not self.base_url:
+            project_number = os.getenv("PROJECT_NUMBER")
+            if not project_number:
+                raise ValueError(
+                    "Set HERODOTUS_BASE_URL or PROJECT_NUMBER before instantiating HerodotusModel."
+                )
+            self.base_url = (
+                f"https://myherodotus-{project_number}.us-west1.run.app/predict"
+            )
 
     @property
     def _model_name(self) -> str:

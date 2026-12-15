@@ -69,5 +69,5 @@ endpoint of the deployed Herodotus app using `curl`.
 curl --header "Content-Type: application/json" \
   --request POST \
   --data '{"message":"I want to go to Greece","model":"agent-assisted"}' \
-  https://myherodotus-1025771077852.us-west1.run.app/predict
+  https://myherodotus-${PROJECT_NUMBER}.us-west1.run.app/predict
 ```

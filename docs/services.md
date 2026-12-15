@@ -213,7 +213,7 @@ curl --header "Content-Type: application/json" \
 ```
 
 Deployed location:
-https://reddit-tool-1025771077852.us-west1.run.app
+https://reddit-tool-${PROJECT_NUMBER}.us-west1.run.app
 
 ### Deploy the agent (Cloud Functions)
 
