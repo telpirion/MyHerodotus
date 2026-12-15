@@ -1,43 +1,40 @@
-import { getAuth, signInWithPopup, GoogleAuthProvider } from 'https://www.gstatic.com/firebasejs/10.14.1/firebase-auth.js'
+import "./firebaseApp.js";
+import { getAuth, onAuthStateChanged, signInWithPopup, GoogleAuthProvider } from "https://www.gstatic.com/firebasejs/10.14.1/firebase-auth.js";
 
-const signIn = () => {
-    const auth = getAuth();
-    const provider = new GoogleAuthProvider();
-    signInWithPopup(auth, provider)
-      .then((result) => {
-        // This gives you a Google Access Token. You can use it to access the Google API.
-        const credential = GoogleAuthProvider.credentialFromResult(result);
-        const token = credential.accessToken;
-    
-        const user = result.user;
+const auth = getAuth();
+const signInBtn = document.getElementById("signIn");
+const errorEl = document.getElementById("authError");
 
-        window.location = `/home?user=${user.email}`;
-      }).catch((error) => {
-        const code = error.code;
-        const message = error.message;
-        const email = error.customData.email;
-        const credential = GoogleAuthProvider.credentialFromError(error);
-
-        console.log(`
-Error code: ${code}
-Error message: ${message}
-Email: ${email}
-`)
-        const xhr = new XMLHttpRequest();
-        xhr.open("POST", "/logClientError", true)
-        xhr.setRequestHeader("Content-Type", "application/json;charset=UTF-8");
-        xhr.send(JSON.stringify( 
-          {
-            code,
-            email,
-            message,
-            credential,
-          }
-        ));
-        window.location = "/error"
-      });
+function showError(msg) {
+  errorEl.textContent = msg;
+  errorEl.classList.remove("is-hidden");
 }
 
-document.getElementById("signIn").addEventListener("click", signIn)
+onAuthStateChanged(auth, (user) => {
+  if (user) {
+    window.location.replace("/home");
+  }
+});
 
-export { signIn };
+const signIn = async () => {
+  errorEl.classList.add("is-hidden");
+  signInBtn.disabled = true;
+  const provider = new GoogleAuthProvider();
+  try {
+    await signInWithPopup(auth, provider);
+    window.location.replace("/home");
+  } catch (error) {
+    signInBtn.disabled = false;
+    if (error && error.code === "auth/popup-closed-by-user") {
+      showError("Sign-in popup was closed. Click the button whenever you're ready to check in.");
+      return;
+    }
+    if (error && error.code === "auth/popup-blocked") {
+      showError("Your browser blocked the sign-in popup. Please allow popups for this site and try again.");
+      return;
+    }
+    showError("Sign-in failed. Please try again in a moment.");
+  }
+};
+
+signInBtn.addEventListener("click", signIn);

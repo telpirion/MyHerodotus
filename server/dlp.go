@@ -3,78 +3,84 @@ package main
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
+	"time"
 
 	dlp "cloud.google.com/go/dlp/apiv2"
 	"cloud.google.com/go/dlp/apiv2/dlppb"
 )
 
-var (
-	// See https://cloud.google.com/dlp/docs/infotypes-reference for complete list of info types.
-	infoTypeNames = []string{"EMAIL_ADDRESS", "AGE", "FIRST_NAME", "LAST_NAME"}
-)
+var infoTypeNames = []string{"EMAIL_ADDRESS", "AGE", "FIRST_NAME", "LAST_NAME"}
 
-// deidentify cleans sensitive data by replacing infoType.
-//
-// Taken from here: https://cloud.google.com/sensitive-data-protection/docs/samples/dlp-deidentify-replace-infotype
-func deidentify(projectID, item string) (string, error) {
-	ctx := context.Background()
+// PIIRedactor redacts sensitive personal data before persisting conversation text.
+type PIIRedactor interface {
+	Deidentify(ctx context.Context, item string) (string, error)
+}
 
+type dlpRedactor struct {
+	projectID string
+	client    *dlp.Client
+}
+
+func newDLPRedactor(ctx context.Context, projectID string) (*dlpRedactor, error) {
 	client, err := dlp.NewClient(ctx)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
-	defer client.Close()
+	return &dlpRedactor{projectID: projectID, client: client}, nil
+}
 
-	input := &dlppb.ContentItem{
-		DataItem: &dlppb.ContentItem_Value{
-			Value: item,
-		},
+func (d *dlpRedactor) Close() error {
+	if d == nil || d.client == nil {
+		return nil
 	}
+	return d.client.Close()
+}
 
-	var infoTypes []*dlppb.InfoType
-	for _, it := range infoTypeNames {
-		infoTypes = append(infoTypes, &dlppb.InfoType{Name: it})
-	}
+func (d *dlpRedactor) Deidentify(ctx context.Context, item string) (string, error) {
+	reqCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
 
-	//  Associate de-identification type with info type.
-	transformation := &dlppb.DeidentifyConfig_InfoTypeTransformations{
-		InfoTypeTransformations: &dlppb.InfoTypeTransformations{
-			Transformations: []*dlppb.InfoTypeTransformations_InfoTypeTransformation{
-				{
-					PrimitiveTransformation: &dlppb.PrimitiveTransformation{
-						Transformation: &dlppb.PrimitiveTransformation_ReplaceWithInfoTypeConfig{},
-					},
-				},
-			},
-		},
+	infoTypes := make([]*dlppb.InfoType, len(infoTypeNames))
+	for i, it := range infoTypeNames {
+		infoTypes[i] = &dlppb.InfoType{Name: it}
 	}
 
 	req := &dlppb.DeidentifyContentRequest{
-		Parent: fmt.Sprintf("projects/%s/locations/global", projectID),
+		Parent: fmt.Sprintf("projects/%s/locations/global", d.projectID),
 		InspectConfig: &dlppb.InspectConfig{
 			InfoTypes: infoTypes,
 		},
 		DeidentifyConfig: &dlppb.DeidentifyConfig{
-			Transformation: transformation,
+			Transformation: &dlppb.DeidentifyConfig_InfoTypeTransformations{
+				InfoTypeTransformations: &dlppb.InfoTypeTransformations{
+					Transformations: []*dlppb.InfoTypeTransformations_InfoTypeTransformation{
+						{
+							PrimitiveTransformation: &dlppb.PrimitiveTransformation{
+								Transformation: &dlppb.PrimitiveTransformation_ReplaceWithInfoTypeConfig{},
+							},
+						},
+					},
+				},
+			},
 		},
-		Item: input,
+		Item: &dlppb.ContentItem{
+			DataItem: &dlppb.ContentItem_Value{
+				Value: item,
+			},
+		},
 	}
 
-	resp, err := client.DeidentifyContent(ctx, req)
+	resp, err := d.client.DeidentifyContent(reqCtx, req)
 	if err != nil {
 		return "", err
 	}
-
 	return resp.GetItem().GetValue(), nil
 }
 
-// transformEmail encrypts a string using a SHA256 hash.
-// This is for deidentification of email addresses used as keys in the
-// production database.
-func transformEmail(email string) string {
-	sha := sha256.New()
-	sha.Write([]byte(email))
-	encryptedEmail := fmt.Sprintf("%x", sha.Sum(nil))
-	return encryptedEmail
+// hashUserID hashes a verified user identifier so Firestore conversation keys avoid storing raw IDs or emails.
+func hashUserID(id string) string {
+	sum := sha256.Sum256([]byte(id))
+	return hex.EncodeToString(sum[:])
 }

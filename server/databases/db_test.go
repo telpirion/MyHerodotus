@@ -1,103 +1,42 @@
 package databases
 
 import (
-	"context"
-	"log"
-	"os"
+	"strings"
 	"testing"
-	"time"
-
-	"cloud.google.com/go/firestore"
-	"github.com/telpirion/MyHerodotus/generated"
 )
 
-var (
-	email           string = "unittest@example.com"
-	email2          string = "unittest2@example.com"
-	_projectID      string
-	_collectionName string = "TestCollection"
-)
-
-func TestMain(m *testing.M) {
-	_projectID = os.Getenv("PROJECT_ID")
-	ctx := context.Background()
-	client, err := firestore.NewClientWithDatabase(ctx, _projectID, DBName)
-	if err != nil {
-		log.Fatal(err)
-
+func TestIsSafeDocID(t *testing.T) {
+	valid := []string{"abc123", "herodotus-0001", "pausanias_42"}
+	for _, id := range valid {
+		if !IsSafeDocID(id) {
+			t.Errorf("expected %q to be valid", id)
+		}
 	}
-	defer client.Close()
-
-	collection := client.Collection(_collectionName)
-	subcollection := collection.Doc(email2).Collection(SubCollectionName)
-	_, _, err = subcollection.Add(ctx, generated.ConversationBit{
-		UserQuery:   "test user query",
-		BotResponse: "test bot response",
-		Created:     time.Now().Unix(),
-	})
-	if err != nil {
-		log.Fatal(err)
-	}
-	_, _, err = subcollection.Add(ctx, generated.ConversationBit{
-		UserQuery:   "test user query 2",
-		BotResponse: "test bot response 2",
-		Created:     time.Now().Unix(),
-	})
-	if err != nil {
-		log.Fatal(err)
-	}
-
-	m.Run()
-
-	//Clean up after tests run
-	_, err = collection.Doc(email).Delete(ctx)
-	if err != nil {
-		log.Fatal(err)
-	}
-
-	_, err = collection.Doc(email2).Delete(ctx)
-	if err != nil {
-		log.Fatal(err)
+	invalid := []string{"", ".", "..", "a/b", `a\b`, "a\x00b", "__reserved__", strings.Repeat("x", 129)}
+	for _, id := range invalid {
+		if IsSafeDocID(id) {
+			t.Errorf("expected %q to be invalid", id)
+		}
 	}
 }
 
-func TestSaveConversation(t *testing.T) {
-	convo := &generated.ConversationBit{
-		UserQuery:   "This is from unit test",
-		BotResponse: "This is a bot response",
-		Created:     time.Now().Unix(),
+func TestFormatPassagesForPrompt(t *testing.T) {
+	if got := FormatPassagesForPrompt(nil); got != "" {
+		t.Fatalf("expected empty string, got %q", got)
 	}
-	id, err := SaveConversation(*convo, email, _projectID)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	if id == "" {
-		t.Error("Empty document ID")
-	}
-
-	nextConvo := &generated.ConversationBit{
-		UserQuery:   "This is also from a unit test",
-		BotResponse: "This is another fake bot response",
-		Created:     time.Now().Unix(),
-	}
-	nextID, err := SaveConversation(*nextConvo, email, _projectID)
-	if err != nil {
-		t.Fatalf("Error on adding next conversation: %v\n\n", err)
-	}
-	if nextID == "" {
-		t.Error("Empty second document ID")
-	}
-}
-
-func TestGetConversation(t *testing.T) {
-	conversations, err := GetConversation(email2, _projectID)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	want := 2
-	if got := len(conversations); got != want {
-		t.Errorf("wanted %d messages, got %d", want, got)
+	out := FormatPassagesForPrompt([]RetrievedPassage{
+		{Source: "Pausanias", Work: "Description of Greece", Citation: "Book 1 (Attica), 1.1", Content: "Sunium stands out."},
+		{Source: "Herodotus", Work: "The Histories", Citation: "Book I (Clio), passage 1", Content: "These are the researches."},
+	})
+	for _, want := range []string{
+		"[Pausanias, Description of Greece, Book 1 (Attica), 1.1]",
+		"Sunium stands out.",
+		"---",
+		"[Herodotus, The Histories, Book I (Clio), passage 1]",
+		"These are the researches.",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("missing %q in:\n%s", want, out)
+		}
 	}
 }

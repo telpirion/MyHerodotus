@@ -1,306 +1,493 @@
 package main
 
 import (
+	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
-	"log"
 	"net/http"
 	"os"
+	"path/filepath"
+	"strings"
 	"time"
-
-	"github.com/joho/godotenv"
-	ai "github.com/telpirion/MyHerodotus/ai"
-	db "github.com/telpirion/MyHerodotus/databases"
-	"github.com/telpirion/MyHerodotus/generated"
+	"unicode/utf8"
 
 	"github.com/gin-gonic/gin"
+	"github.com/joho/godotenv"
+	"github.com/telpirion/MyHerodotus/ai"
+	db "github.com/telpirion/MyHerodotus/databases"
+	"github.com/telpirion/MyHerodotus/generated"
+	"golang.org/x/time/rate"
 )
 
-var (
-	r              *gin.Engine
-	projectID      string
-	userEmail      string = "anonymous@example.com"
-	encryptedEmail string
-	userEmailParam string = "user"
-	contextTokens  int32
+const (
+	maxRequestBodyBytes = 16 << 10 // 16 KiB
+	maxMessageRunes     = 2000
+	maxHistoryTurns     = 10
+	greetingMessage     = "Hello! I hear that you want to go on a trip somewhere. Tell me about it—or try Ancient Guides mode to explore Herodotus and Pausanias."
 )
 
-type ClientError struct {
-	Code       string `json:"code" binding:"required"`
-	Message    string `json:"message" binding:"required"`
-	Email      string `json:"email" binding:"required"`
-	Credential string `json:"credential" binding:"required"`
+type predictor interface {
+	Predict(ctx context.Context, query, modality string, history []*generated.ConversationBit) (string, string, error)
+	CountTokens(ctx context.Context, text string) (int32, error)
 }
 
-type UserRating struct {
-	BotResponse string `json:"response" binding:"required"`
-	UserRating  string `json:"rating"   binding:"required"`
-	DocumentID  string `json:"document" binding:"required"`
+type conversationStore interface {
+	SaveConversation(ctx context.Context, collectionName, userKey string, convo *generated.ConversationBit) (string, error)
+	UpdateConversation(ctx context.Context, collectionName, userKey, documentID, rating string) error
+	GetRecentConversations(ctx context.Context, collectionName, userKey string, limit int) ([]*generated.ConversationBit, error)
 }
 
-type UserMessage struct {
+type firestoreRetriever struct {
+	store      *db.Store
+	collection string
+}
+
+func (r firestoreRetriever) SearchPassages(ctx context.Context, query []float32, limit int) ([]db.RetrievedPassage, error) {
+	return r.store.SearchPassages(ctx, r.collection, query, limit)
+}
+
+type firebaseWebConfig struct {
+	APIKey            string `json:"apiKey"`
+	AuthDomain        string `json:"authDomain"`
+	ProjectID         string `json:"projectId"`
+	StorageBucket     string `json:"storageBucket,omitempty"`
+	MessagingSenderID string `json:"messagingSenderId,omitempty"`
+	AppID             string `json:"appId,omitempty"`
+}
+
+type appConfig struct {
+	ProjectID           string
+	CollectionName      string
+	EmbeddingCollection string
+	FirestoreDB         string
+	HasTunedGemini      bool
+	EnableDLP           bool
+	SiteDir             string
+	FaviconPath         string
+	Firebase            firebaseWebConfig
+}
+
+type serverApp struct {
+	cfg      appConfig
+	ai       predictor
+	store    conversationStore
+	redactor PIIRedactor
+	verifier TokenVerifier
+	limiter  *apiRateLimiter
+}
+
+type userMessage struct {
 	Message string `json:"message" binding:"required"`
 	Model   string `json:"model" binding:"required"`
 }
 
-func main() {
-	err := godotenv.Load()
-	if err != nil {
-		log.Fatal("Error loading .env file")
-	}
-
-	defer func() {
-		if r := recover(); r != nil {
-			LogError(fmt.Sprintf("Error: %v", r))
-		}
-	}()
-
-	projectID = os.Getenv("PROJECT_ID")
-	if _loggerName, ok := os.LookupEnv("LOGGER_NAME"); ok {
-		loggerName = _loggerName
-	}
-	writeTimeSeriesValue(projectID, "Herodotus warming up")
-	defer func() {
-		writeTimeSeriesValue(projectID, "Herodotus shutting down")
-	}()
-
-	LogInfo("Starting Herodotus...")
-
-	r = gin.Default()
-	r.LoadHTMLGlob("../site/html/*")
-	r.Static("/js", "../site/js")
-	r.Static("/css", "../site/css")
-	r.StaticFile("/favicon.ico", "./favicon.ico")
-
-	r.GET("/home", startConversation)
-	r.POST("/home", respondToUser)
-	r.GET("/", login)
-	r.POST("/logClientError", clientError)
-	r.GET("/error", errPage)
-	r.POST("/rateResponse", rateResponse)
-	r.POST("/predict", predict)
-
-	log.Fatal(r.Run(":8080"))
+type userRating struct {
+	UserRating string `json:"rating" binding:"required"`
+	DocumentID string `json:"document" binding:"required"`
 }
 
-func login(c *gin.Context) {
-	LogInfo("Login request received")
+type clientErrorReport struct {
+	Code string `json:"code" binding:"required"`
+}
+
+func main() {
+	// Load .env only when present for local development; Cloud Run injects env vars directly.
+	if err := godotenv.Load(); err != nil && !errors.Is(err, os.ErrNotExist) {
+		logger.Warn("unable to load .env file; continuing with process environment", "err", err)
+	}
+
+	projectID := firstNonEmpty(os.Getenv("PROJECT_ID"), os.Getenv("GOOGLE_CLOUD_PROJECT"))
+	if projectID == "" {
+		logger.Error("PROJECT_ID environment variable is required")
+		os.Exit(1)
+	}
+
+	ctx := context.Background()
+	aiCfg := ai.ConfigFromEnv(projectID)
+	cfg := appConfig{
+		ProjectID:           projectID,
+		CollectionName:      db.CollectionNameFromEnv(),
+		EmbeddingCollection: db.EmbeddingCollectionFromEnv(),
+		FirestoreDB:         db.DBNameFromEnv(),
+		HasTunedGemini:      aiCfg.HasTunedGemini(),
+		EnableDLP:           !strings.EqualFold(strings.TrimSpace(os.Getenv("ENABLE_DLP")), "false"),
+		SiteDir:             resolveSiteDir(),
+		FaviconPath:         resolveFaviconPath(),
+		Firebase: firebaseWebConfig{
+			APIKey:            strings.TrimSpace(os.Getenv("FIREBASE_API_KEY")),
+			AuthDomain:        firstNonEmpty(os.Getenv("FIREBASE_AUTH_DOMAIN"), projectID+".firebaseapp.com"),
+			ProjectID:         firstNonEmpty(os.Getenv("FIREBASE_PROJECT_ID"), projectID),
+			StorageBucket:     strings.TrimSpace(os.Getenv("FIREBASE_STORAGE_BUCKET")),
+			MessagingSenderID: strings.TrimSpace(os.Getenv("FIREBASE_MESSAGING_SENDER_ID")),
+			AppID:             strings.TrimSpace(os.Getenv("FIREBASE_APP_ID")),
+		},
+	}
+
+	store, err := db.NewStore(ctx, projectID, cfg.FirestoreDB)
+	if err != nil {
+		logger.Error("failed to initialize Firestore client", "database", cfg.FirestoreDB, "err", err)
+		os.Exit(1)
+	}
+	defer store.Close()
+
+	retriever := firestoreRetriever{store: store, collection: cfg.EmbeddingCollection}
+	aiSvc, err := ai.NewService(ctx, aiCfg, retriever)
+	if err != nil {
+		logger.Error("failed to initialize Vertex AI client", "err", err)
+		os.Exit(1)
+	}
+
+	verifier, err := newFirebaseVerifier(ctx, cfg.Firebase.ProjectID)
+	if err != nil {
+		logger.Error("failed to initialize Firebase Auth verifier", "err", err)
+		os.Exit(1)
+	}
+
+	var redactor PIIRedactor
+	if cfg.EnableDLP {
+		r, err := newDLPRedactor(ctx, projectID)
+		if err != nil {
+			logger.Error("failed to initialize DLP client; conversation persistence will be skipped until fixed", "err", err)
+		} else {
+			defer r.Close()
+			redactor = r
+		}
+	}
+
+	app := &serverApp{
+		cfg:      cfg,
+		ai:       aiSvc,
+		store:    store,
+		redactor: redactor,
+		verifier: verifier,
+		limiter: newAPIRateLimiter(
+			rate.Every(time.Minute/perUserRatePerMin),
+			perUserBurst,
+			rate.Every(time.Minute/globalRatePerMin),
+			globalBurst,
+		),
+	}
+
+	router := app.buildRouter()
+
+	addr := strings.TrimSpace(os.Getenv("ADDR"))
+	if addr == "" {
+		port := firstNonEmpty(os.Getenv("PORT"), "8080")
+		addr = ":" + port
+	}
+
+	srv := &http.Server{
+		Addr:              addr,
+		Handler:           router,
+		ReadHeaderTimeout: 10 * time.Second,
+		WriteTimeout:      120 * time.Second,
+		IdleTimeout:       60 * time.Second,
+	}
+
+	logger.Info("starting MyHerodotus",
+		"addr", addr,
+		"project", projectID,
+		"firestore_db", cfg.FirestoreDB,
+		"embedding_collection", cfg.EmbeddingCollection,
+		"gemini_model", aiCfg.GeminiModel,
+		"vertex_location", aiCfg.Location,
+		"embedding_model", aiCfg.EmbeddingModel,
+		"has_tuned_gemini", cfg.HasTunedGemini,
+		"dlp_enabled", cfg.EnableDLP,
+	)
+	if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		logger.Error("server exited with error", "err", err)
+		os.Exit(1)
+	}
+}
+
+func firstNonEmpty(values ...string) string {
+	for _, v := range values {
+		if trimmed := strings.TrimSpace(v); trimmed != "" {
+			return trimmed
+		}
+	}
+	return ""
+}
+
+func resolveSiteDir() string {
+	for _, candidate := range []string{"./site", "../site"} {
+		if info, err := os.Stat(candidate); err == nil && info.IsDir() {
+			return candidate
+		}
+	}
+	return "./site"
+}
+
+func resolveFaviconPath() string {
+	for _, candidate := range []string{"./favicon.ico", "./server/favicon.ico"} {
+		if info, err := os.Stat(candidate); err == nil && !info.IsDir() {
+			return candidate
+		}
+	}
+	return "./favicon.ico"
+}
+
+func (a *serverApp) buildRouter() *gin.Engine {
+	r := gin.New()
+	r.Use(gin.Recovery())
+	r.Use(securityHeadersMiddleware(a.cfg.Firebase.AuthDomain))
+
+	r.LoadHTMLGlob(filepath.Join(a.cfg.SiteDir, "html", "*.html"))
+	r.Static("/js", filepath.Join(a.cfg.SiteDir, "js"))
+	r.Static("/css", filepath.Join(a.cfg.SiteDir, "css"))
+	r.StaticFile("/favicon.ico", a.cfg.FaviconPath)
+
+	r.GET("/healthz", func(c *gin.Context) {
+		c.JSON(http.StatusOK, gin.H{"status": "ok"})
+	})
+	r.GET("/config.js", a.configJSHandler)
+	r.GET("/", a.loginHandler)
+	r.GET("/home", a.homePageHandler)
+	r.GET("/error", a.errorPageHandler)
+
+	// TODO(security): Authentication uses stateless Firebase ID tokens sent via Authorization: Bearer
+	// headers rather than session cookies, so CSRF tokens do not apply to these endpoints.
+	api := r.Group("/")
+	api.Use(requireAuth(a.verifier))
+	api.Use(rateLimitMiddleware(a.limiter))
+	api.Use(maxBodyBytes(maxRequestBodyBytes))
+	{
+		api.POST("/home", a.respondToUserHandler)
+		api.POST("/rateResponse", a.rateResponseHandler)
+		api.POST("/predict", a.predictHandler)
+		api.POST("/logClientError", a.clientErrorHandler)
+	}
+
+	return r
+}
+
+func (a *serverApp) configJSHandler(c *gin.Context) {
+	c.Header("Cache-Control", "no-store")
+	if a.cfg.Firebase.APIKey == "" {
+		c.String(http.StatusServiceUnavailable, "// Firebase client configuration is not set.\n")
+		return
+	}
+	payload, err := json.Marshal(a.cfg.Firebase)
+	if err != nil {
+		logger.Error("failed to marshal Firebase web config", "err", err)
+		c.String(http.StatusInternalServerError, "// Configuration error.\n")
+		return
+	}
+	body := fmt.Sprintf("export const firebaseConfig = %s;\n", payload)
+	c.Data(http.StatusOK, "application/javascript; charset=utf-8", []byte(body))
+}
+
+func (a *serverApp) loginHandler(c *gin.Context) {
 	c.HTML(http.StatusOK, "login.html", gin.H{})
 }
 
-func startConversation(c *gin.Context) {
-	writeTimeSeriesValue(projectID, "Start of conversation")
-	// extractParams will redirect if user isn't logged in.
-	userEmail = extractParams(c)
-	encryptedEmail = userEmail
-
-	if os.Getenv("CONFIGURATION_NAME") != "HerodotusDev" {
-		encryptedEmail = transformEmail(userEmail)
-	}
-
-	LogInfo("Start conversation request received")
-
-	// create a new conversation context
-	convoHistory, err := db.GetConversation(encryptedEmail, projectID)
-	if err != nil {
-		LogError(fmt.Sprintf("couldn't get conversation history: %v\n", err))
-	}
-
-	// VertexAI + Gemini caching has a hard lower minimum; warn if the
-	// minimum isn't reached
-	convoContext, err := ai.StoreConversationContext(convoHistory, projectID)
-	var minConvoNum *ai.MinCacheNotReachedError
-	if errors.As(err, &minConvoNum) {
-		LogWarning(err.Error())
-	} else if err != nil {
-		LogError(fmt.Sprintf("couldn't store conversation context: %v\n", err))
-	}
-
-	contextTokens, err = ai.GetTokenCount(convoContext, projectID)
-	if err != nil {
-		LogWarning(fmt.Sprintf("couldn't get context token count: %v\n", err))
-	}
-
-	// Populate the conversation context variable for grounding both Gemma and
-	// Gemini (< 33000 tokens) caching.
-	err = ai.SetConversationContext(convoHistory)
-	if err != nil {
-		LogError(fmt.Sprintf("couldn't set conversation context: %v\n", err))
-	}
-
+func (a *serverApp) homePageHandler(c *gin.Context) {
+	// Serve only the static shell with no user data; index.js verifies Firebase auth
+	// and sends the verified Bearer ID token on every API call.
 	c.HTML(http.StatusOK, "index.html", gin.H{
-		"Message": "Hello! I hear that you want to go on a trip somewhere. Tell me about it.",
+		"Message":        greetingMessage,
+		"HasTunedGemini": a.cfg.HasTunedGemini,
 	})
 }
 
-func respondToUser(c *gin.Context) {
-	defer writeTimeSeriesValue(projectID, "End of conversation")
-	// extractParams will redirect if user isn't logged in.
-	userEmail = extractParams(c)
+func (a *serverApp) errorPageHandler(c *gin.Context) {
+	c.HTML(http.StatusOK, "error.html", gin.H{})
+}
 
-	LogInfo("Respond to user request received")
+func validateUserMessage(msg *userMessage) error {
+	msg.Message = strings.TrimSpace(msg.Message)
+	msg.Model = strings.TrimSpace(msg.Model)
+	if msg.Message == "" {
+		return errors.New("message cannot be empty")
+	}
+	if utf8.RuneCountInString(msg.Message) > maxMessageRunes {
+		return fmt.Errorf("message exceeds %d characters", maxMessageRunes)
+	}
+	if msg.Model == "" {
+		return errors.New("model is required")
+	}
+	return nil
+}
 
-	// Parse data
-	var userMsg UserMessage
-	var botResponse string
-	var promptTemplateName string
-	err := c.BindJSON(&userMsg)
-	if err != nil {
-		responseMsg := fmt.Sprintf("could not parse client message: %v\n", err)
-		LogError(responseMsg)
-		c.JSON(http.StatusBadRequest, gin.H{
-			"Message": responseMsg,
-		})
+func writePredictionError(c *gin.Context, err error) {
+	switch {
+	case errors.Is(err, ai.ErrGemmaUnavailable), errors.Is(err, ai.ErrTunedUnavailable), errors.Is(err, ai.ErrInvalidModel):
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+	default:
+		logger.Error("prediction failed", "err", err)
+		c.JSON(http.StatusBadGateway, gin.H{"error": "Oops! I had trouble answering that. Please try again in a moment."})
+	}
+}
+
+func (a *serverApp) respondToUserHandler(c *gin.Context) {
+	user, ok := currentUser(c)
+	if !ok {
+		c.JSON(http.StatusUnauthorized, gin.H{"error": "sign-in required"})
 		return
 	}
 
-	botResponse, promptTemplateName, err = ai.Predict(userMsg.Message, userMsg.Model, projectID)
-	if err != nil {
-		LogError(fmt.Sprintf("bad response from %s: %v\n", userMsg.Model, err))
-		c.JSON(http.StatusOK, gin.H{
-			"Message": "Oops! I had troubles understanding that ...",
-		})
+	var msg userMessage
+	if err := c.ShouldBindJSON(&msg); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid request payload"})
+		return
+	}
+	if err := validateUserMessage(&msg); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
 
-	// Store data in Firestore
-	documentID, err := updateDatabase(projectID, userMsg.Message, userMsg.Model, promptTemplateName, botResponse)
-	if err != nil {
-		LogError(err.Error())
+	reqCtx, cancel := context.WithTimeout(c.Request.Context(), 90*time.Second)
+	defer cancel()
+
+	userKey := hashUserID(user.UID)
+	var history []*generated.ConversationBit
+	if a.store != nil {
+		var err error
+		history, err = a.store.GetRecentConversations(reqCtx, a.cfg.CollectionName, userKey, maxHistoryTurns)
+		if err != nil {
+			logger.Warn("failed loading conversation history; continuing without history", "err", err)
+		}
 	}
+
+	botResponse, promptName, err := a.ai.Predict(reqCtx, msg.Message, msg.Model, history)
+	if err != nil {
+		writePredictionError(c, err)
+		return
+	}
+
+	docID := a.persistConversation(reqCtx, userKey, msg.Message, msg.Model, promptName, botResponse)
 
 	c.JSON(http.StatusOK, gin.H{
 		"Message": struct {
-			Message    string
-			Email      string
-			DocumentID string
+			Message    string `json:"Message"`
+			DocumentID string `json:"DocumentID"`
 		}{
 			Message:    botResponse,
-			Email:      userEmail,
-			DocumentID: documentID,
+			DocumentID: docID,
 		},
 	})
 }
 
-func updateDatabase(projectID, userMessage, modelName, promptTemplateName, botResponse string) (string, error) {
-	// Remove PII from message
-	cleanMsg, err := deidentify(projectID, userMessage)
-	if err != nil {
-		return "", fmt.Errorf("couldn't deidentify user message: %v", err)
+func (a *serverApp) persistConversation(ctx context.Context, userKey, rawUserMsg, modelName, promptName, rawBotResp string) string {
+	if a.store == nil {
+		return ""
+	}
+	cleanUser := rawUserMsg
+	cleanBot := rawBotResp
+	if a.cfg.EnableDLP {
+		if a.redactor == nil {
+			logger.Warn("skipping conversation persistence because DLP is enabled but uninitialized")
+			return ""
+		}
+		var err error
+		cleanUser, err = a.redactor.Deidentify(ctx, rawUserMsg)
+		if err != nil {
+			logger.Warn("DLP failed on user message; skipping persistence", "err", err)
+			return ""
+		}
+		cleanBot, err = a.redactor.Deidentify(ctx, rawBotResp)
+		if err != nil {
+			logger.Warn("DLP failed on bot response; skipping persistence", "err", err)
+			return ""
+		}
 	}
 
-	// Remove any sensitive data from botResponse.
-	botResponse, err = deidentify(projectID, botResponse)
-	if err != nil {
-		return "", fmt.Errorf("couldn't deidentify bot response: %v", err)
-	}
-
-	// Get the number of tokens in the user message and response
-	botTokens, err := ai.GetTokenCount(botResponse, projectID)
-	if err != nil {
-		return "", fmt.Errorf("can't get bot token count: %v", err)
-	}
-
-	userTokens, err := ai.GetTokenCount(cleanMsg, projectID)
-	if err != nil {
-		return "", fmt.Errorf("can't get bot token count: %v", err)
-	}
+	userTokens, _ := a.ai.CountTokens(ctx, cleanUser)
+	botTokens, _ := a.ai.CountTokens(ctx, cleanBot)
 
 	convo := &generated.ConversationBit{
-		UserQuery:   cleanMsg,
-		BotResponse: botResponse,
+		UserQuery:   cleanUser,
+		BotResponse: cleanBot,
 		Created:     time.Now().Unix(),
-		Model:       modelName,
-		Prompt:      promptTemplateName,
-		TokenCount:  botTokens + userTokens,
+		Model:       strings.ToLower(modelName),
+		Prompt:      promptName,
+		TokenCount:  userTokens + botTokens,
 	}
-
-	// Store the conversation in Firestore and update the cachedContext
-	// This is dual-entry accounting so that we don't have to query Firestore
-	// every time to update the cached context
-	documentID, err := db.SaveConversation(*convo, encryptedEmail, projectID)
+	docID, err := a.store.SaveConversation(ctx, a.cfg.CollectionName, userKey, convo)
 	if err != nil {
-		return "", fmt.Errorf("couldn't save conversation: %v", err)
+		logger.Warn("failed saving conversation", "err", err)
+		return ""
 	}
-	return documentID, nil
+	return docID
 }
 
-func errPage(c *gin.Context) {
-	c.HTML(http.StatusOK, "error.html", gin.H{})
-}
-
-func clientError(c *gin.Context) {
-	var cError ClientError
-	if err := c.ShouldBindJSON(&cError); err != nil {
-		LogError(fmt.Sprintf("clientError JSON: %v\n", err))
-	}
-	LogError(fmt.Sprintf("clientError: %s, %s, %s\n", cError.Code, cError.Message, cError.Email))
-	c.JSON(http.StatusOK, gin.H{"error": "message logged"})
-}
-
-func extractParams(c *gin.Context) string {
-	// Verify that the user is signed in before answering
-	userEmail = c.Query(userEmailParam)
-	if userEmail == "" {
-		LogWarning("User attempted to navigate directly to /home; redirected to sign-in")
-		c.Request.URL.Path = "/"
-		r.HandleContext(c)
-	}
-	return userEmail
-}
-
-func rateResponse(c *gin.Context) {
-	LogInfo("User rating received")
-	var userRating UserRating
-	err := c.BindJSON(&userRating)
-	if err != nil {
-		LogError(err.Error())
-		c.JSON(http.StatusBadRequest, gin.H{
-			"Message": "JSON incorrect",
-		})
+func (a *serverApp) rateResponseHandler(c *gin.Context) {
+	user, ok := currentUser(c)
+	if !ok {
+		c.JSON(http.StatusUnauthorized, gin.H{"error": "sign-in required"})
 		return
 	}
 
-	err = db.UpdateConversation(userRating.DocumentID, encryptedEmail, userRating.UserRating, projectID)
-	if err != nil {
-		LogError(err.Error())
-		c.JSON(http.StatusBadRequest, gin.H{
-			"Message": "Couldn't record rating",
-		})
+	var rating userRating
+	if err := c.ShouldBindJSON(&rating); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid rating payload"})
 		return
 	}
-	LogInfo("User rating successfully recorded")
+	if rating.UserRating != "thumbUp" && rating.UserRating != "thumbDown" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "rating must be thumbUp or thumbDown"})
+		return
+	}
+	if !db.IsSafeDocID(rating.DocumentID) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid document ID"})
+		return
+	}
+	if a.store == nil {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "database unavailable"})
+		return
+	}
 
+	reqCtx, cancel := context.WithTimeout(c.Request.Context(), 10*time.Second)
+	defer cancel()
+
+	userKey := hashUserID(user.UID)
+	if err := a.store.UpdateConversation(reqCtx, a.cfg.CollectionName, userKey, rating.DocumentID, rating.UserRating); err != nil {
+		logger.Warn("failed recording rating", "err", err)
+		c.JSON(http.StatusBadRequest, gin.H{"error": "couldn't record rating"})
+		return
+	}
 	c.JSON(http.StatusOK, gin.H{"success": "rating logged"})
 }
 
-func predict(c *gin.Context) {
-	var userMsg UserMessage
-	err := c.BindJSON(&userMsg)
-	if err != nil {
-		responseMsg := fmt.Sprintf("predict: could not parse client message: %v\n", err)
-		LogError(responseMsg)
-		c.JSON(http.StatusBadRequest, gin.H{
-			"Message": responseMsg,
-		})
+func (a *serverApp) predictHandler(c *gin.Context) {
+	var msg userMessage
+	if err := c.ShouldBindJSON(&msg); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid request payload"})
+		return
+	}
+	if err := validateUserMessage(&msg); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
 
-	botResponse, _, err := ai.Predict(userMsg.Message, userMsg.Model, projectID)
+	reqCtx, cancel := context.WithTimeout(c.Request.Context(), 90*time.Second)
+	defer cancel()
+
+	botResponse, _, err := a.ai.Predict(reqCtx, msg.Message, msg.Model, nil)
 	if err != nil {
-		responseMsg := fmt.Sprintf("predict: could not get prediction: %v\n", err)
-		LogError(responseMsg)
-		c.JSON(http.StatusBadRequest, gin.H{
-			"Message": responseMsg,
-		})
+		writePredictionError(c, err)
 		return
 	}
-
 	c.JSON(http.StatusOK, gin.H{
 		"Message": struct {
-			Message string
+			Message string `json:"Message"`
 		}{
 			Message: botResponse,
 		},
 	})
+}
+
+func (a *serverApp) clientErrorHandler(c *gin.Context) {
+	var report clientErrorReport
+	if err := c.ShouldBindJSON(&report); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid error payload"})
+		return
+	}
+	code := strings.TrimSpace(report.Code)
+	if len(code) > 64 {
+		code = code[:64]
+	}
+	logger.Warn("client error reported", "code", code)
+	c.JSON(http.StatusOK, gin.H{"status": "logged"})
 }

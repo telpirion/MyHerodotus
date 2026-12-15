@@ -1,136 +1,145 @@
-/*
-*
-The data will be persisted in Firestore. The document structure will look like this:
-
-Collection name: Herodotus
-
-Subcollection: "Conversations"
-
-Herodotus [
-
-	{
-		[EMAIL] {
-			Conversations: [
-				{
-					BotResponse: string
-					UserQuery: string
-					Created: timestamp
-					Model: string
-					Prompt: string
-					rating: string ("thumbUp" or "thumbDown")
-				}
-			]
-	  	}
-	}
-
-]
-*/
 package databases
 
 import (
 	"context"
+	"fmt"
 	"os"
+	"strings"
 
 	"cloud.google.com/go/firestore"
-	"google.golang.org/api/iterator"
-
 	"github.com/telpirion/MyHerodotus/generated"
+	"google.golang.org/api/iterator"
 )
 
 const (
-	DBName            string = "l200"
-	SubCollectionName string = "Conversations"
+	DefaultDBName              = "myherodotus"
+	DefaultCollectionName      = "Herodotus"
+	DefaultEmbeddingCollection = "Guides"
+	SubCollectionName          = "Conversations"
 )
 
-var CollectionName string = "HerodotusDev"
-
-/*
-	type ConversationBit struct {
-		BotResponse string
-		UserQuery   string
-		Model       string
-		Prompt      string
-		Created     time.Time
-		TokenCount  int32
+// DBNameFromEnv returns the configured Firestore database ID or DefaultDBName.
+func DBNameFromEnv() string {
+	if v := strings.TrimSpace(os.Getenv("FIRESTORE_DB")); v != "" {
+		return v
 	}
-*/
-type ConversationHistory struct {
-	UserEmail     string
-	Conversations []generated.ConversationBit
+	return DefaultDBName
 }
 
-func SaveConversation(convo generated.ConversationBit, userEmail, projectID string) (string, error) {
-	ctx := context.Background()
-
-	// Get CollectionName for running in staging or prod
-	_collectionName, ok := os.LookupEnv("COLLECTION_NAME")
-	if ok {
-		CollectionName = _collectionName
+// CollectionNameFromEnv returns the configured conversations collection or DefaultCollectionName.
+func CollectionNameFromEnv() string {
+	if v := strings.TrimSpace(os.Getenv("COLLECTION_NAME")); v != "" {
+		return v
 	}
+	return DefaultCollectionName
+}
 
-	client, err := firestore.NewClientWithDatabase(ctx, projectID, DBName)
+// EmbeddingCollectionFromEnv returns the configured vector-search collection or DefaultEmbeddingCollection.
+func EmbeddingCollectionFromEnv() string {
+	if v := strings.TrimSpace(os.Getenv("EMBEDDING_COLLECTION")); v != "" {
+		return v
+	}
+	return DefaultEmbeddingCollection
+}
+
+// Store wraps a reusable Firestore client targeting a single database.
+type Store struct {
+	client *firestore.Client
+}
+
+// NewStore connects to the specified Firestore database (or DefaultDBName if empty).
+func NewStore(ctx context.Context, projectID, dbName string) (*Store, error) {
+	if strings.TrimSpace(projectID) == "" {
+		return nil, fmt.Errorf("firestore: projectID is required")
+	}
+	if strings.TrimSpace(dbName) == "" {
+		dbName = DefaultDBName
+	}
+	client, err := firestore.NewClientWithDatabase(ctx, projectID, dbName)
+	if err != nil {
+		return nil, err
+	}
+	return &Store{client: client}, nil
+}
+
+// Close releases the underlying Firestore client.
+func (s *Store) Close() error {
+	if s == nil || s.client == nil {
+		return nil
+	}
+	return s.client.Close()
+}
+
+// IsSafeDocID validates that a Firestore document ID is a single non-empty path segment.
+func IsSafeDocID(id string) bool {
+	if id == "" || len(id) > 128 || id == "." || id == ".." {
+		return false
+	}
+	if strings.HasPrefix(id, "__") && strings.HasSuffix(id, "__") {
+		return false
+	}
+	return !strings.ContainsAny(id, "/\\\x00")
+}
+
+// SaveConversation appends a conversation turn under collectionName/{userKey}/Conversations.
+func (s *Store) SaveConversation(ctx context.Context, collectionName, userKey string, convo *generated.ConversationBit) (string, error) {
+	if !IsSafeDocID(userKey) {
+		return "", fmt.Errorf("firestore: invalid user key")
+	}
+	conversations := s.client.Collection(collectionName).Doc(userKey).Collection(SubCollectionName)
+	docRef, _, err := conversations.Add(ctx, convo)
 	if err != nil {
 		return "", err
 	}
-	defer client.Close()
-
-	docRef := client.Collection(CollectionName).Doc(userEmail)
-	conversations := docRef.Collection(SubCollectionName)
-	docRef, _, err = conversations.Add(ctx, convo)
-
-	return docRef.ID, err
+	return docRef.ID, nil
 }
 
-func UpdateConversation(documentId, userEmail, rating, projectID string) error {
-
-	// Get CollectionName for running in staging or prod
-	_collectionName, ok := os.LookupEnv("COLLECTION_NAME")
-	if ok {
-		CollectionName = _collectionName
+// UpdateConversation sets the Rating field on an existing conversation turn owned by userKey.
+func (s *Store) UpdateConversation(ctx context.Context, collectionName, userKey, documentID, rating string) error {
+	if !IsSafeDocID(userKey) || !IsSafeDocID(documentID) {
+		return fmt.Errorf("firestore: invalid user key or document ID")
 	}
-
-	ctx := context.Background()
-	client, err := firestore.NewClientWithDatabase(ctx, projectID, DBName)
-	if err != nil {
-		return err
-	}
-	defer client.Close()
-
-	docRef := client.Collection(CollectionName).Doc(userEmail).Collection(SubCollectionName).Doc(documentId)
-	docRef.Set(ctx, map[string]interface{}{
-		"Rating": rating,
-	}, firestore.Merge(firestore.FieldPath{"Rating"}))
-
-	return nil
+	docRef := s.client.Collection(collectionName).Doc(userKey).Collection(SubCollectionName).Doc(documentID)
+	_, err := docRef.Update(ctx, []firestore.Update{
+		{Path: "Rating", Value: rating},
+	})
+	return err
 }
 
-func GetConversation(userEmail, projectID string) ([]generated.ConversationBit, error) {
-	ctx := context.Background()
-	conversations := []generated.ConversationBit{}
-	client, err := firestore.NewClientWithDatabase(ctx, projectID, DBName)
-	if err != nil {
-		return conversations, err
+// GetRecentConversations returns up to limit most recent turns in chronological order (oldest first).
+func (s *Store) GetRecentConversations(ctx context.Context, collectionName, userKey string, limit int) ([]*generated.ConversationBit, error) {
+	if !IsSafeDocID(userKey) {
+		return nil, fmt.Errorf("firestore: invalid user key")
 	}
-	defer client.Close()
+	if limit <= 0 {
+		limit = 10
+	}
+	iter := s.client.Collection(collectionName).
+		Doc(userKey).
+		Collection(SubCollectionName).
+		OrderBy("Created", firestore.Desc).
+		Limit(limit).
+		Documents(ctx)
+	defer iter.Stop()
 
-	// Check whether this user exists in the database or not
-	docRef := client.Collection(CollectionName).Doc(userEmail)
-	iter := docRef.Collection(SubCollectionName).Documents(ctx)
+	var desc []*generated.ConversationBit
 	for {
 		doc, err := iter.Next()
 		if err == iterator.Done {
 			break
 		}
 		if err != nil {
-			return conversations, err
+			return nil, err
 		}
-		var convo generated.ConversationBit
-		err = doc.DataTo(&convo)
-		if err != nil {
-
+		convo := new(generated.ConversationBit)
+		if err := doc.DataTo(convo); err != nil {
 			continue
 		}
-		conversations = append(conversations, convo)
+		desc = append(desc, convo)
 	}
-	return conversations, nil
+
+	for i, j := 0, len(desc)-1; i < j; i, j = i+1, j-1 {
+		desc[i], desc[j] = desc[j], desc[i]
+	}
+	return desc, nil
 }

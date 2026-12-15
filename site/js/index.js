@@ -1,130 +1,160 @@
-import { getAuth,  onAuthStateChanged } from 'https://www.gstatic.com/firebasejs/10.14.1/firebase-auth.js'
+import "./firebaseApp.js";
+import { getAuth, onAuthStateChanged, signOut } from "https://www.gstatic.com/firebasejs/10.14.1/firebase-auth.js";
 
-window.addEventListener("load", function () {
-    const send = document.querySelector('#send');
-    const auth = getAuth();
-    let userEmail = ""
+const auth = getAuth();
+let inFlight = false;
 
-    if (send.attachEvent) {
-        send.attachEvent("click", processForm);
-    } else {
-        send.addEventListener("click", processForm);
+window.addEventListener("load", () => {
+  const sendBtn = document.getElementById("send");
+  const input = document.getElementById("userMsg");
+  const signOutBtn = document.getElementById("signOut");
+
+  sendBtn.addEventListener("click", processForm);
+  input.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      processForm();
     }
-    
-    onAuthStateChanged(auth, (user) => {
-        if (user) {
-          userEmail = user.email;
-        } else {
-            window.location = `/?message=sign-in-required`;
-        }
-    });
+  });
 
-    document.addEventListener("msg", toggleProgressBar);
+  signOutBtn.addEventListener("click", async () => {
+    await signOut(auth);
+    window.location.replace("/");
+  });
 
-    document.querySelectorAll(".thumb").forEach(e => {
-        e.addEventListener("click", processRating);
-    });
+  onAuthStateChanged(auth, (user) => {
+    if (!user) {
+      window.location.replace("/?message=sign-in-required");
+    }
+  });
+
+  document.querySelectorAll(".thumb").forEach((el) => {
+    el.addEventListener("click", processRating);
+  });
 });
 
-function toggleProgressBar() {
-    document.querySelector("progress").classList.toggle("is-hidden");
-    document.querySelector(".message-actual").classList.toggle("is-hidden");
+function setLoading(loading) {
+  inFlight = loading;
+  document.getElementById("send").disabled = loading;
+  document.getElementById("userMsg").disabled = loading;
+  document.querySelector("progress").classList.toggle("is-hidden", !loading);
+  document.querySelector(".message-actual").classList.toggle("is-hidden", loading);
 }
 
-function processRating(e) {
-    const toast = window.document.querySelector('.notification');
-    const rating = e.currentTarget.getAttribute("id");
-    const botMessage = window.document.querySelector(".message-actual")
-    const document = botMessage.dataset.document;
-    const response = botMessage.textContent;
-    const payload = {
-        rating,
-        response,
-        document,
-    }
+function setRatingButtonsEnabled(enabled) {
+  document.querySelectorAll(".thumb").forEach((el) => {
+    el.disabled = !enabled;
+  });
+}
 
-    fetch(`/rateResponse`, {
-        method: "POST",
-        body: JSON.stringify(payload),
-        headers: {
-            "Content-Type": "application/json",
-        }
-    })
-    .then(response => {
-        return response.json();
-    })
-    .then(data => {
-        console.log(data);
-        toast.classList.toggle("toast");
-        toast.classList.toggle("toast-hide");
-        window.setTimeout(()=>{
-            toast.classList.toggle("toast-hide");
-            toast.classList.toggle("toast");
-        }, 5000);
-    })
-    .catch(e => {
-        console.log(`error: ${e}`);
+async function getAuthHeaders() {
+  const user = auth.currentUser;
+  if (!user) {
+    window.location.replace("/?message=sign-in-required");
+    return null;
+  }
+  const idToken = await user.getIdToken();
+  return {
+    "Content-Type": "application/json",
+    "Authorization": `Bearer ${idToken}`,
+  };
+}
+
+async function processRating(e) {
+  const botMessage = document.querySelector(".message-actual");
+  const documentID = botMessage.dataset.document;
+  if (!documentID) {
+    return;
+  }
+  const rating = e.currentTarget.getAttribute("id");
+  const headers = await getAuthHeaders();
+  if (!headers) {
+    return;
+  }
+
+  try {
+    const resp = await fetch("/rateResponse", {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ rating, document: documentID }),
     });
+    if (resp.status === 401) {
+      window.location.replace("/?message=session-expired");
+      return;
+    }
+    if (!resp.ok) {
+      return;
+    }
+    const toast = document.querySelector(".notification");
+    toast.classList.add("toast");
+    toast.classList.remove("toast-hide");
+    window.setTimeout(() => {
+      toast.classList.add("toast-hide");
+      toast.classList.remove("toast");
+    }, 4000);
+  } catch (_) {
+    // Ignore transient rating network errors.
+  }
 }
 
-function processForm(e) {
-    // Collect data and return early if there is no message from user.
-    const message = document.getElementById("userMsg").value;
-    if (message === "") {
-        return;
-    }
+async function processForm() {
+  if (inFlight) {
+    return;
+  }
+  const input = document.getElementById("userMsg");
+  const message = input.value.trim();
+  if (!message) {
+    return;
+  }
 
-    // Emit 'msg' event for bot progress bar
-    const event = new Event("msg");
-    document.dispatchEvent(event);
+  const headers = await getAuthHeaders();
+  if (!headers) {
+    return;
+  }
 
-    // Get the user email address
-    const auth = getAuth();
-    const user = auth.currentUser;
-    
-    // If the user hasn't signed in, redirect them to the sign-in page.
-    if (!user) {
-        window.location = `/?status=unauthorized`;
-    }
+  const selection = document.getElementById("modelSelect");
+  const model = selection.value;
+  const botMessage = document.querySelector(".message-actual");
 
-    const selection = document.getElementById("modelSelect");
-    const model = selection.options[selection.selectedIndex].text;
+  setLoading(true);
+  setRatingButtonsEnabled(false);
 
-    const payload = {
-        model,
-        message,
-    };
-
-    fetch(`/home?user=${user.email}`, {
-        method: "POST",
-        body: JSON.stringify(payload),
-        headers: {
-            "Content-Type": "application/json",
-        }
-    })
-    .then(response => {
-        return response.json();
-    })
-    .then(data => {
-        console.log(data);
-        const response = data.Message.Message;
-        const botMessage = document.querySelector(".message-actual")
-        botMessage.innerHTML = convertMDtoHTML(response);
-        botMessage.dataset.document = data.Message.DocumentID;
-
-        // Toggle visibility
-        const evt = new Event("msg");
-        document.dispatchEvent(evt);
-    })
-    .catch(e => {
-        console.log(`error: ${e}`);
-        const botMessage = document.querySelector(".message-actual")
-        botMessage.innerHTML = `Whoops! Something went wrong. Error: ${e}`;
+  try {
+    const resp = await fetch("/home", {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ model, message }),
     });
-    return true;
-}
+    if (resp.status === 401) {
+      window.location.replace("/?message=session-expired");
+      return;
+    }
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok) {
+      botMessage.textContent = data.error || "Whoops! Something went wrong. Please try again.";
+      delete botMessage.dataset.document;
+      return;
+    }
+    const reply = data && data.Message && typeof data.Message.Message === "string"
+      ? data.Message.Message
+      : "No response received.";
+    const docID = data && data.Message && typeof data.Message.DocumentID === "string"
+      ? data.Message.DocumentID
+      : "";
 
-function convertMDtoHTML(markdown) {
-    const rawHTML = marked.parse(markdown);
-    return DOMPurify.sanitize(rawHTML);
+    botMessage.innerHTML = DOMPurify.sanitize(marked.parse(reply));
+    if (docID) {
+      botMessage.dataset.document = docID;
+      setRatingButtonsEnabled(true);
+    } else {
+      delete botMessage.dataset.document;
+    }
+    input.value = "";
+  } catch (_) {
+    botMessage.textContent = "Whoops! Could not reach Herodotus right now. Please try again.";
+    delete botMessage.dataset.document;
+  } finally {
+    setLoading(false);
+    input.focus();
+  }
 }

@@ -1,33 +1,22 @@
-FROM golang:1.23 AS build
+FROM golang:1.26-alpine AS builder
 
-ARG BUILD_VER=HerodotusStaging
+WORKDIR /src/server
+COPY server/go.mod server/go.sum ./
+RUN go mod download && go mod verify
 
-ENV CGO_ENABLED=0
-ENV ENDPOINT_ID=3122353538139684864
-ENV COLLECTION_NAME=$BUILD_VER
-ENV LOGGER_NAME=$BUILD_VER
-ENV CONFIGURATION_NAME=$BUILD_VER
-ENV TUNED_MODEL_ENDPOINT_ID=1926929312049528832
+COPY server/ ./
+RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/myherodotus .
 
-WORKDIR /
+FROM gcr.io/distroless/static-debian12:nonroot
 
-COPY site/js ./site/js
-COPY site/css ./site/css
-COPY site/html ./site/html
-COPY prompts ./server/templates
-COPY server/favicon.ico ./server/favicon.ico
-COPY server/generated ./server/generated
-COPY server/ai ./server/ai
-COPY server/databases ./server/databases
-COPY server/*.go ./server
+WORKDIR /app
+COPY --from=builder /out/myherodotus /app/myherodotus
+COPY site /app/site
+COPY prompts /app/templates
+COPY server/favicon.ico /app/favicon.ico
 
-COPY server/go.mod server/go.sum ./server/
-WORKDIR /server
-RUN go mod download
-
-RUN go build -o main .
-
-# Set the entry point command to run the built binary
-CMD ["./main"]
-
+ENV GIN_MODE=release
+ENV PORT=8080
 EXPOSE 8080
+
+ENTRYPOINT ["/app/myherodotus"]

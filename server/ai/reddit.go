@@ -3,20 +3,33 @@ package ai
 import (
 	"context"
 	"fmt"
+	"strings"
+	"time"
 
 	"github.com/vartanbeno/go-reddit/v2/reddit"
 )
 
-const subredditName = "travel"
+const (
+	subredditName  = "travel"
+	maxRedditChars = 8000
+	redditTimeout  = 15 * time.Second
+)
 
-func getRedditPosts(location string) (string, error) {
+func getRedditPosts(ctx context.Context, location string) (string, error) {
+	location = strings.TrimSpace(location)
+	if location == "" {
+		return "", fmt.Errorf("reddit: location is required")
+	}
+
+	reqCtx, cancel := context.WithTimeout(ctx, redditTimeout)
+	defer cancel()
+
 	client, err := reddit.NewReadonlyClient()
 	if err != nil {
 		return "", err
 	}
 
-	ctx := context.Background()
-	posts, _, err := client.Subreddit.SearchPosts(ctx, location, subredditName, &reddit.ListPostSearchOptions{
+	posts, _, err := client.Subreddit.SearchPosts(reqCtx, location, subredditName, &reddit.ListPostSearchOptions{
 		ListPostOptions: reddit.ListPostOptions{
 			ListOptions: reddit.ListOptions{
 				Limit: 5,
@@ -28,22 +41,30 @@ func getRedditPosts(location string) (string, error) {
 		return "", err
 	}
 
-	response := ""
-
+	var b strings.Builder
 	for _, post := range posts {
-		if post.Body != "" {
-
-			postAndComments, _, err := client.Post.Get(ctx, post.ID)
-			if err != nil {
-				response += fmt.Sprintf("Title: %s, Post: %s",
-					post.Title, post.Body)
-				continue
-			}
-
-			response += fmt.Sprintf("Title: %s, Post: %s, Top Comment: %v\n",
-				post.Title, post.Body, postAndComments.Comments[0])
+		if strings.TrimSpace(post.Body) == "" {
+			continue
 		}
+		var entry string
+		postAndComments, _, err := client.Post.Get(reqCtx, post.ID)
+		if err != nil || postAndComments == nil || len(postAndComments.Comments) == 0 || postAndComments.Comments[0] == nil {
+			entry = fmt.Sprintf("Title: %s\nPost: %s\n\n", post.Title, post.Body)
+		} else {
+			entry = fmt.Sprintf("Title: %s\nPost: %s\nTop Comment: %s\n\n", post.Title, post.Body, postAndComments.Comments[0].Body)
+		}
+		if b.Len()+len(entry) > maxRedditChars {
+			remaining := maxRedditChars - b.Len()
+			if remaining > 0 {
+				b.WriteString(entry[:remaining])
+			}
+			break
+		}
+		b.WriteString(entry)
 	}
 
-	return response, nil
+	if b.Len() == 0 {
+		return "No relevant r/travel posts were found for that location.", nil
+	}
+	return b.String(), nil
 }

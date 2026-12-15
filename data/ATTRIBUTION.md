@@ -1,0 +1,4 @@
+# Data Attribution
+
+- **Herodotus, *The Histories*** (`data/history.mb.txt`): Translated by George Rawlinson (public domain), provided by the MIT Internet Classics Archive (http://classics.mit.edu/Herodotus/history.html).
+- **Pausanias, *Description of Greece*** (`data/pausanias.perseus-eng2.xml`, Books 1–10): Translated by W.H.S. Jones and H.A. Ormerod (Loeb Classical Library, Harvard University Press / William Heinemann Ltd., 1918–1935). Digitized by the Perseus Digital Library, Tufts University (https://www.perseus.tufts.edu/), sourced from https://github.com/PerseusDL/canonical-greekLit/blob/master/data/tlg0525/tlg001/tlg0525.tlg001.perseus-eng2.xml, and made available under the Creative Commons Attribution-ShareAlike 4.0 International license (https://creativecommons.org/licenses/by-sa/4.0/).

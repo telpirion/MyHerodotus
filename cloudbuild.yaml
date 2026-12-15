@@ -1,20 +1,15 @@
-
-# Builds the Kleos Sample Evaluation service into a container image.
+# Builds the MyHerodotus web service image in us-east1 (matches telpirion-com Cloud Build quota).
 steps:
 - name: 'gcr.io/cloud-builders/docker'
   script: |
-    set -x
-    docker build -t ${_LOCATION}-docker.pkg.dev/$PROJECT_ID/${_REPO}/${_IMAGE}:${_VERSION} .
-
-images:
-- ${_LOCATION}-docker.pkg.dev/$PROJECT_ID/${_REPO}/${_IMAGE}:${_VERSION}
+    docker build -t ${_REGION}-docker.pkg.dev/$PROJECT_ID/${_REPO}/${_IMAGE}:${_VERSION} .
+  automapSubstitutions: true
 
 substitutions:
-  _VERSION: v0.7.1
-  _IMAGE: base-image
-  _LOCATION: us-west1
-  _REPO: my-herodotus
+  _REGION: us-east1
+  _REPO: telpirion-com
+  _IMAGE: my-herodotus
+  _VERSION: v2.0.0
 
-
-options:
-  automapSubstitutions: true
+images:
+- '${_REGION}-docker.pkg.dev/$PROJECT_ID/${_REPO}/${_IMAGE}:${_VERSION}'
